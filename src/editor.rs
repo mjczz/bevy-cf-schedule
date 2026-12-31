@@ -16,6 +16,7 @@ pub enum Dialog {
     },
     Log(Id, Option<Record>),
     Day(NaiveDate),
+    BatchDelete(Vec<Item>),
     Setup,
     Example,
 }
@@ -34,7 +35,7 @@ pub fn primary(label: &str) -> Button<'_> {
         .min_size(vec2(94., 36.))
 }
 
-fn danger(ui: &mut Ui, label: &str) -> bool {
+pub fn danger(ui: &mut Ui, label: &str) -> bool {
     ui.button(RichText::new(label).color(Color32::from_rgb(189, 49, 67)))
         .clicked()
 }
@@ -134,38 +135,65 @@ fn form(
                 field(&mut cols[0], "日期（年-月-日）", date);
                 field(&mut cols[1], "开始时间（时:分）", start);
             });
-            if select_gym(ui, data, gym) {
-                p.coach = 0;
-                p.course = 0;
-            }
-            let coaches = data
-                .coaches
-                .iter()
-                .filter(|c| c.gym == *gym)
-                .map(|c| (c.id, c.name.as_str()));
-            let courses = data
-                .courses
-                .iter()
-                .filter(|c| c.gym == *gym)
-                .map(|c| (c.id, c.name.as_str()));
-            if coaches.clone().next().is_none() || courses.clone().next().is_none() {
-                ui.colored_label(Color32::DARK_RED, "请先为该场馆添加教练和课程，或切换场馆");
-            }
-            select(ui, "教练", &mut p.coach, coaches);
-            if select(ui, "课程", &mut p.course, courses) {
-                p.duration = data.course(p.course).duration;
-            }
-            if p.course != 0 {
-                let c = data.course(p.course);
-                if !c.description.is_empty() {
-                    ui.label(RichText::new(&c.description).color(MUTED));
+            match &mut p.activity {
+                Activity::Lesson { driving } => {
+                    ui.label("学车科目");
+                    ui.horizontal(|ui| {
+                        for subject in ["科目一", "科目二", "科目三", "科目四"] {
+                            ui.selectable_value(&mut driving.subject, subject.into(), subject);
+                        }
+                    });
+                    ui.add(
+                        TextEdit::singleline(&mut driving.subject)
+                            .desired_width(f32::INFINITY)
+                            .margin(vec2(9., 7.))
+                            .hint_text("也可自填，例如：科二 · 倒车入库"),
+                    );
+                    field(ui, "驾校 / 练车地点（选填）", &mut driving.location);
+                    field(ui, "教练（选填）", &mut driving.instructor);
+                }
+                Activity::Workout { coach, course } => {
+                    if select_gym(ui, data, gym) {
+                        *coach = 0;
+                        *course = 0;
+                    }
+                    let coaches = data
+                        .coaches
+                        .iter()
+                        .filter(|c| c.gym == *gym)
+                        .map(|c| (c.id, c.name.as_str()));
+                    let courses = data
+                        .courses
+                        .iter()
+                        .filter(|c| c.gym == *gym)
+                        .map(|c| (c.id, c.name.as_str()));
+                    if coaches.clone().next().is_none() || courses.clone().next().is_none() {
+                        ui.colored_label(
+                            Color32::DARK_RED,
+                            "请先为该场馆添加教练和课程，或切换场馆",
+                        );
+                    }
+                    select(ui, "教练", coach, coaches);
+                    if select(ui, "课程", course, courses) {
+                        p.duration = data.course(*course).duration;
+                    }
+                    if *course != 0 {
+                        let c = data.course(*course);
+                        if !c.description.is_empty() {
+                            ui.label(RichText::new(&c.description).color(MUTED));
+                        }
+                    }
                 }
             }
             ui.horizontal(|ui| {
                 ui.label("计划时长");
                 minutes(ui, &mut p.duration);
             });
-            notes(ui, "训练安排 / 备注", &mut p.notes);
+            if p.driving() {
+                notes(ui, "学习内容 / 备注", &mut p.notes);
+            } else {
+                notes(ui, "训练安排 / 备注", &mut p.notes);
+            }
         }
     }
 }
@@ -184,7 +212,13 @@ fn parse_start(start: &str) -> Result<u16, String> {
 impl Dialog {
     pub fn edit(item: Item, data: &Schedule) -> Self {
         let (gym, date, start) = match &item {
-            Item::Plan(p) => (data.course(p.course).gym, p.date.to_string(), time(p.start)),
+            Item::Plan(p) => {
+                let gym = match p.activity {
+                    Activity::Workout { course, .. } => data.course(course).gym,
+                    Activity::Lesson { .. } => 0,
+                };
+                (gym, p.date.to_string(), time(p.start))
+            }
             _ => (0, String::new(), String::new()),
         };
         Self::Edit {
@@ -196,12 +230,41 @@ impl Dialog {
         }
     }
 
+    pub fn delete(item: Item, data: &Schedule) -> Self {
+        let mut dialog = Self::edit(item, data);
+        if let Self::Edit { deleting, .. } = &mut dialog {
+            *deleting = true;
+        }
+        dialog
+    }
+
     pub fn plan(date: NaiveDate, data: &Schedule) -> Self {
         let Some(gym) = data.available_gym() else {
             return Self::Setup;
         };
         let course = data.courses.iter().find(|c| c.gym == gym).unwrap();
         let coach = data.coaches.iter().find(|c| c.gym == gym).unwrap();
+        Self::new_plan(
+            date,
+            data,
+            Activity::Workout {
+                coach: coach.id,
+                course: course.id,
+            },
+            course.duration,
+        )
+    }
+
+    pub fn driving(date: NaiveDate, data: &Schedule) -> Self {
+        let driving = Driving {
+            subject: "科目二".into(),
+            location: String::new(),
+            instructor: String::new(),
+        };
+        Self::new_plan(date, data, Activity::Lesson { driving }, 60)
+    }
+
+    fn new_plan(date: NaiveDate, data: &Schedule, activity: Activity, duration: u16) -> Self {
         let start = data
             .plans
             .iter()
@@ -215,9 +278,8 @@ impl Dialog {
                 id: 0,
                 date,
                 start,
-                course: course.id,
-                coach: coach.id,
-                duration: course.duration,
+                activity,
+                duration,
                 notes: String::new(),
                 record: None,
             }),
@@ -280,6 +342,45 @@ impl Dialog {
                     action = Action::Cancel;
                 }
             }
+            Self::BatchDelete(items) => {
+                ui.heading(format!("批量删除 {} 项", items.len()));
+                let records = items
+                    .iter()
+                    .filter(|v| matches!(v,Item::Plan(p) if p.record.is_some()))
+                    .count();
+                if records > 0 {
+                    ui.colored_label(
+                        Color32::DARK_RED,
+                        format!("将同时删除 {records} 条完成记录，记录曲线会随之更新。"),
+                    );
+                }
+                let mut blocked = false;
+                ScrollArea::vertical()
+                    .id_salt("delete_preview")
+                    .max_height(244.)
+                    .show(ui, |ui| {
+                        for item in items.iter() {
+                            ui.label(item.summary(data));
+                            if let Some(reason) = item.references(data) {
+                                ui.colored_label(Color32::DARK_RED, reason);
+                                blocked = true;
+                            }
+                            ui.separator();
+                        }
+                    });
+                if blocked {
+                    ui.label(
+                        "本次所选条目中有资料仍在使用。请先解除关联或取消勾选，整批数据都会保留。",
+                    );
+                    if ui.button("返回列表").clicked() {
+                        action = Action::Cancel;
+                    }
+                } else {
+                    footer(ui, error, "确认批量删除", &mut action, || {
+                        data.delete_many(items)
+                    });
+                }
+            }
             Self::Example => {
                 ui.heading("载入示例数据");
                 ui.label("将添加一组虚构的场馆、教练、课程和训练计划，包含已完成的训练记录。可以逐条编辑或删除。");
@@ -290,20 +391,18 @@ impl Dialog {
             Self::Day(date) => {
                 ui.heading(date.format("%Y年%m月%d日").to_string());
                 for p in data.plans.iter().filter(|p| p.date == *date) {
-                    let course = data.course(p.course);
                     ui.group(|ui| {
                         ui.set_width(380.);
                         ui.label(format!(
                             "{} – {}    {}",
                             time(p.start),
                             time(p.start + p.duration),
-                            course.name
+                            p.title(data)
                         ));
-                        ui.label(format!(
-                            "{}  ·  {}",
-                            data.gym(course.gym).name,
-                            data.coach(p.coach).name
-                        ));
+                        ui.label(p.details(data));
+                        if !p.notes.is_empty() {
+                            ui.label(&p.notes);
+                        }
                         ui.horizontal(|ui| {
                             if ui.button("编辑计划").clicked() {
                                 action = Action::Open(Self::edit(Item::Plan(p.clone()), data));
@@ -319,6 +418,8 @@ impl Dialog {
                                 && ui
                                     .button(if p.record.is_some() {
                                         "查看记录"
+                                    } else if p.driving() {
+                                        "登记学车"
                                     } else {
                                         "登记训练"
                                     })
@@ -326,12 +427,18 @@ impl Dialog {
                             {
                                 action = Action::Open(Self::log(p));
                             }
+                            if danger(ui, "删除") {
+                                action = Action::Open(Self::delete(Item::Plan(p.clone()), data));
+                            }
                         });
                     });
                 }
                 ui.horizontal(|ui| {
-                    if ui.add(primary("添加计划")).clicked() {
+                    if ui.add(primary("添加训练")).clicked() {
                         action = Action::Open(Self::plan(*date, data));
+                    }
+                    if ui.button("＋ 学车").clicked() {
+                        action = Action::Open(Self::driving(*date, data));
                     }
                     if ui.button("关闭").clicked() {
                         action = Action::Cancel;
@@ -356,8 +463,10 @@ impl Dialog {
                 ui.heading(format!("{verb}{}", item.label()));
                 ui.add_space(5.);
                 if *deleting {
+                    let summary = item.summary(data);
+                    ui.label(summary);
                     ui.label(if matches!(item,Item::Plan(p) if p.record.is_some()) {
-                        "确认删除该计划及其训练记录？"
+                        "确认删除该计划及其完成记录？"
                     } else {
                         "确认删除该条目？"
                     });
@@ -388,25 +497,37 @@ impl Dialog {
             }
             Self::Log(id, record) => {
                 let plan = data.plan(*id);
-                ui.heading("训练记录");
+                ui.heading(if plan.driving() {
+                    "学车记录"
+                } else {
+                    "训练记录"
+                });
                 ui.label(format!(
                     "{}   {}   {}",
                     plan.date,
                     time(plan.start),
-                    data.course(plan.course).name
+                    plan.title(data)
                 ));
                 if let Some(r) = record {
                     ui.horizontal(|ui| {
-                        ui.label("实际训练时长");
+                        ui.label("实际时长");
                         minutes(ui, &mut r.minutes);
                     });
-                    notes(ui, "训练成绩 / 感受", &mut r.result);
-                    if plan.record.is_some() && danger(ui, "撤销完成") {
+                    notes(
+                        ui,
+                        if plan.driving() {
+                            "练习情况 / 教练反馈"
+                        } else {
+                            "训练成绩 / 感受"
+                        },
+                        &mut r.result,
+                    );
+                    if plan.record.is_some() && danger(ui, "删除记录") {
                         *record = None;
                         return action;
                     }
                 } else {
-                    ui.label("确认删除训练记录并将计划恢复为未完成？");
+                    ui.label("确认删除记录并将计划恢复为未完成？");
                 }
                 footer(
                     ui,
@@ -414,7 +535,7 @@ impl Dialog {
                     if record.is_some() {
                         "保存记录"
                     } else {
-                        "确认撤销"
+                        "确认删除记录"
                     },
                     &mut action,
                     || {

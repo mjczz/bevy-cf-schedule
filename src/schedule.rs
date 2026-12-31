@@ -67,15 +67,70 @@ pub struct Course {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct Driving {
+    pub subject: String,
+    pub location: String,
+    pub instructor: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Activity {
+    Workout { coach: Id, course: Id },
+    Lesson { driving: Driving },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Plan {
     pub id: Id,
-    pub coach: Id,
-    pub course: Id,
+    // Preserve the existing top-level coach/course keys in saved workout plans.
+    #[serde(flatten)]
+    pub activity: Activity,
     pub date: NaiveDate,
     pub start: u16,
     pub duration: u16,
     pub notes: String,
     pub record: Option<Record>,
+}
+
+impl Plan {
+    pub fn driving(&self) -> bool {
+        matches!(self.activity, Activity::Lesson { .. })
+    }
+
+    pub fn title<'a>(&'a self, data: &'a Schedule) -> &'a str {
+        match &self.activity {
+            Activity::Workout { course, .. } => &data.course(*course).name,
+            Activity::Lesson { driving } => &driving.subject,
+        }
+    }
+
+    pub fn details(&self, data: &Schedule) -> String {
+        match &self.activity {
+            Activity::Workout { course, coach } => format!(
+                "{}  ·  {}",
+                data.gym(data.course(*course).gym).name,
+                data.coach(*coach).name
+            ),
+            Activity::Lesson { driving } => {
+                ["学车", driving.location.trim(), driving.instructor.trim()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("  ·  ")
+            }
+        }
+    }
+
+    pub fn summary(&self, data: &Schedule) -> String {
+        format!(
+            "{}  {} – {}    {}",
+            self.date,
+            time(self.start),
+            time(self.start + self.duration),
+            self.title(data)
+        )
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -90,6 +145,11 @@ pub struct Schedule {
     pub coaches: Vec<Coach>,
     pub courses: Vec<Course>,
     pub plans: Vec<Plan>,
+}
+
+pub struct MonthChart<'a> {
+    pub minutes: Vec<u32>,
+    pub sessions: Vec<Vec<(&'a Plan, &'a Record)>>,
 }
 
 pub enum Item {
@@ -109,11 +169,44 @@ impl Item {
         }
     }
 
+    pub fn summary(&self, data: &Schedule) -> String {
+        match self {
+            Self::Gym(g) => g.name.clone(),
+            Self::Coach(c) => format!("{} · {}", data.gym(c.gym).name, c.name),
+            Self::Course(c) => format!("{} · {}", data.gym(c.gym).name, c.name),
+            Self::Plan(p) => p.summary(data),
+        }
+    }
+
+    pub fn references(&self, data: &Schedule) -> Option<String> {
+        match self {
+            Self::Gym(g) => {
+                let coaches = data.coaches.iter().filter(|c| c.gym == g.id).count();
+                let courses = data.courses.iter().filter(|c| c.gym == g.id).count();
+                (coaches + courses > 0).then(|| format!("关联 {coaches} 位教练、{courses} 门课程"))
+            }
+            Self::Coach(_) | Self::Course(_) => {
+                let count = data
+                    .plans
+                    .iter()
+                    .filter(|p| match (self, &p.activity) {
+                        (Self::Coach(c), Activity::Workout { coach, .. }) => c.id == *coach,
+                        (Self::Course(c), Activity::Workout { course, .. }) => c.id == *course,
+                        _ => false,
+                    })
+                    .count();
+                (count > 0).then(|| format!("关联 {count} 项计划"))
+            }
+            Self::Plan(_) => None,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Gym(_) => "场馆",
             Self::Coach(_) => "教练",
             Self::Course(_) => "课程",
+            Self::Plan(p) if p.driving() => "学车计划",
             Self::Plan(_) => "训练计划",
         }
     }
@@ -143,16 +236,30 @@ impl Schedule {
             .filter(move |p| month(p.date) == month(date))
     }
 
-    pub fn daily_minutes(&self, date: NaiveDate) -> Vec<u32> {
+    pub fn month_chart(
+        &self,
+        date: NaiveDate,
+        driving: bool,
+        subject: Option<&str>,
+    ) -> MonthChart<'_> {
         let first = month(date);
-        let days = (first + chrono::Months::new(1) - first).num_days();
-        let mut totals = vec![0; days as usize];
-        for p in self.in_month(date) {
-            if let Some(record) = &p.record {
-                totals[p.date.day0() as usize] += u32::from(record.minutes);
+        let days = (first + chrono::Months::new(1) - first).num_days() as usize;
+        let mut sessions = vec![Vec::new(); days];
+        for plan in self.in_month(date) {
+            if plan.driving() != driving
+                || (driving && subject.is_some_and(|s| plan.title(self).trim() != s))
+            {
+                continue;
+            }
+            if let Some(record) = &plan.record {
+                sessions[plan.date.day0() as usize].push((plan, record));
             }
         }
-        totals
+        let minutes = sessions
+            .iter()
+            .map(|day| day.iter().map(|(_, r)| u32::from(r.minutes)).sum())
+            .collect();
+        MonthChart { minutes, sessions }
     }
 
     pub fn available_gym(&self) -> Option<Id> {
@@ -166,13 +273,44 @@ impl Schedule {
     }
 
     // IDs stay stable across renames, sorting and JSON round trips.
+    pub fn delete_many(&self, items: &[Item]) -> Result<Self, String> {
+        let first = items.first().ok_or("请先勾选要删除的条目")?;
+        let ids: std::collections::HashSet<_> = items.iter().map(Item::id).collect();
+        if ids.len() != items.len()
+            || items
+                .iter()
+                .any(|item| std::mem::discriminant(item) != std::mem::discriminant(first))
+        {
+            return Err("请选择同一列表的不同条目".into());
+        }
+        let mut next = self.clone();
+        macro_rules! remove {
+            ($list:expr) => {{
+                let before = $list.len();
+                $list.retain(|entry| !ids.contains(&entry.id));
+                if before - $list.len() != ids.len() {
+                    return Err("部分条目已不存在，请重新选择".into());
+                }
+            }};
+        }
+        match first {
+            Item::Gym(_) => remove!(next.gyms),
+            Item::Coach(_) => remove!(next.coaches),
+            Item::Course(_) => remove!(next.courses),
+            Item::Plan(_) => remove!(next.plans),
+        }
+        next.validate()?;
+        Ok(next)
+    }
+
     pub fn changed(&self, item: &Item, delete: bool, today: NaiveDate) -> Result<Self, String> {
+        if delete {
+            return self.delete_many(std::slice::from_ref(item));
+        }
         let mut next = self.clone();
         macro_rules! update {
             ($list:expr,$entry:expr) => {{
-                if delete {
-                    $list.retain(|v| v.id != $entry.id);
-                } else if $entry.id == 0 {
+                if $entry.id == 0 {
                     let mut value = $entry.clone();
                     value.id = $list.iter().map(|v| v.id).max().unwrap_or(0) + 1;
                     $list.push(value);
@@ -189,8 +327,8 @@ impl Schedule {
             Item::Coach(c) => update!(next.coaches, c),
             Item::Course(c) => update!(next.courses, c),
             Item::Plan(p) => {
-                if p.record.is_some() && p.date > today && !delete {
-                    return Err("只能登记今天或之前的训练".into());
+                if p.record.is_some() && p.date > today {
+                    return Err("只能登记今天或之前的记录".into());
                 }
                 update!(next.plans, p);
             }
@@ -243,16 +381,25 @@ impl Schedule {
             if p.id == 0 || p.id == Id::MAX || !ids.insert(p.id) {
                 return Err("训练计划编号无效".into());
             }
-            let coach = self.coaches.iter().find(|c| c.id == p.coach);
-            let course = self.courses.iter().find(|c| c.id == p.course);
-            let (Some(coach), Some(course)) = (coach, course) else {
-                return Err("计划需要教练和课程。请先调整关联的训练计划".into());
-            };
-            if coach.gym != course.gym {
-                return Err("教练和课程必须属于同一场馆，请先调整关联计划".into());
+            match &p.activity {
+                Activity::Workout { coach, course } => {
+                    let coach = self.coaches.iter().find(|c| c.id == *coach);
+                    let course = self.courses.iter().find(|c| c.id == *course);
+                    let (Some(coach), Some(course)) = (coach, course) else {
+                        return Err("计划需要教练和课程。请先调整关联的训练计划".into());
+                    };
+                    if coach.gym != course.gym {
+                        return Err("教练和课程必须属于同一场馆，请先调整关联计划".into());
+                    }
+                }
+                Activity::Lesson { driving } => {
+                    if driving.subject.trim().is_empty() {
+                        return Err("请填写学车科目".into());
+                    }
+                }
             }
             if p.duration == 0 || u32::from(p.start) + u32::from(p.duration) > 1440 {
-                return Err("请检查时长，训练须在当天结束".into());
+                return Err("请检查时长，计划须在当天结束".into());
             }
             if p.record
                 .as_ref()
@@ -268,9 +415,9 @@ impl Schedule {
                     "{} {}「{}」与 {}「{}」时间重叠",
                     p.date,
                     time(other.start),
-                    self.course(other.course).name,
+                    other.title(self),
                     time(p.start),
-                    course.name
+                    p.title(self)
                 ));
             }
             previous = Some(p);
@@ -385,8 +532,7 @@ impl Schedule {
             });
             data.plans.push(Plan {
                 id: day.into(),
-                coach,
-                course,
+                activity: Activity::Workout { coach, course },
                 date,
                 start,
                 duration,
@@ -457,17 +603,20 @@ mod tests {
         let today = leap_day();
         let data = Schedule::example(month(today), today);
         let mut plan = data.plans[0].clone();
-        let course = data.course(plan.course);
-        let coach = data.coach(plan.coach);
+        let Activity::Workout { coach, course } = &mut plan.activity else {
+            unreachable!()
+        };
+        let course = data.course(*course);
+        let current_coach = data.coach(*coach);
         assert!(
             data.changed(&Item::Course(course.clone()), true, today)
                 .is_err()
         );
         assert!(
-            data.changed(&Item::Coach(coach.clone()), true, today)
+            data.changed(&Item::Coach(current_coach.clone()), true, today)
                 .is_err()
         );
-        plan.coach = data
+        *coach = data
             .coaches
             .iter()
             .find(|c| c.gym != course.gym)
@@ -497,6 +646,47 @@ mod tests {
     }
 
     #[test]
+    fn mixed_calendar_keeps_legacy_fields_and_detects_driving_conflicts() {
+        let today = leap_day();
+        let mut data = Schedule::example(month(today), today);
+        let mut lesson = data.plans[0].clone();
+        lesson.id = 0;
+        lesson.activity = Activity::Lesson {
+            driving: Driving {
+                subject: "科目二".into(),
+                location: "城东练车场".into(),
+                instructor: "陈教练".into(),
+            },
+        };
+        lesson.notes = "侧方停车".into();
+        let error = data
+            .changed(&Item::Plan(lesson.clone()), false, today)
+            .err()
+            .unwrap();
+        assert!(error.contains("科目二"));
+        lesson.start += lesson.duration;
+        data = data
+            .changed(&Item::Plan(lesson.clone()), false, today)
+            .unwrap();
+        let encoded = serde_json::to_value(&data).unwrap();
+        let plans = encoded["plans"].as_array().unwrap();
+        assert!(plans[0].get("course").is_some() && plans[0].get("coach").is_some());
+        assert!(plans[0].get("driving").is_none());
+        assert_eq!(plans[1]["driving"]["instructor"], "陈教练");
+        assert!(plans[1].get("course").is_none());
+        let mut loaded: Schedule = serde_json::from_value(encoded).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded.plans[1].notes, "侧方停车");
+        let before = loaded.month_chart(today, false, None).minutes;
+        let removed = loaded
+            .changed(&Item::Plan(loaded.plans[1].clone()), true, today)
+            .unwrap();
+        assert_eq!(removed.month_chart(today, false, None).minutes, before);
+        assert_eq!(removed.month_chart(today, true, None).minutes, vec![0; 29]);
+        assert_eq!(removed.plans.len(), data.plans.len() - 1);
+    }
+
+    #[test]
     fn chart_counts_only_logged_minutes_and_combines_sessions() {
         let today = leap_day();
         let mut data = Schedule::example(month(today), today);
@@ -504,8 +694,10 @@ mod tests {
         let mut plan = Plan {
             id: 0,
             date: today,
-            coach: 1,
-            course: 1,
+            activity: Activity::Workout {
+                coach: 1,
+                course: 1,
+            },
             start: 540,
             duration: 60,
             notes: String::new(),
@@ -514,7 +706,7 @@ mod tests {
         data = data
             .changed(&Item::Plan(plan.clone()), false, today)
             .unwrap();
-        assert_eq!(data.daily_minutes(today), vec![0; 29]);
+        assert_eq!(data.month_chart(today, false, None).minutes, vec![0; 29]);
         plan.id = data.plans[0].id;
         plan.record = Some(Record {
             minutes: 38,
@@ -528,18 +720,23 @@ mod tests {
         data = data
             .changed(&Item::Plan(plan.clone()), false, today)
             .unwrap();
-        assert_eq!(data.daily_minutes(today)[28], 76);
+        assert_eq!(data.month_chart(today, false, None).minutes[28], 76);
         plan.date = today + Duration::days(1);
         assert!(data.changed(&Item::Plan(plan), false, today).is_err());
         let bytes = serde_json::to_vec(&data).unwrap();
         let mut loaded: Schedule = serde_json::from_slice(&bytes).unwrap();
         loaded.validate().unwrap();
-        assert_eq!(loaded.daily_minutes(today)[28], 76);
-        assert_eq!(loaded.daily_minutes(today + Duration::days(1)), vec![0; 31]);
+        assert_eq!(loaded.month_chart(today, false, None).minutes[28], 76);
+        assert_eq!(
+            loaded
+                .month_chart(today + Duration::days(1), false, None)
+                .minutes,
+            vec![0; 31]
+        );
         let mut first = loaded.plans[0].clone();
         first.record = None;
         let updated = loaded.changed(&Item::Plan(first), false, today).unwrap();
-        assert_eq!(updated.daily_minutes(today)[28], 38);
+        assert_eq!(updated.month_chart(today, false, None).minutes[28], 38);
     }
 }
 
@@ -559,7 +756,10 @@ fn saves_and_reopens_without_overwriting_invalid_data() {
     store.save(&example).unwrap();
     drop(store);
     let (store, loaded) = Store::open_in(dir.clone()).unwrap();
-    assert_eq!(loaded.daily_minutes(date), example.daily_minutes(date));
+    assert_eq!(
+        loaded.month_chart(date, false, None).minutes,
+        example.month_chart(date, false, None).minutes
+    );
     let file = store.path.clone();
     drop(store);
     fs::write(&file, "invalid").unwrap();
